@@ -1,0 +1,36 @@
+{
+  "name": "@eventcatalog/core-local",
+  "version": "2.56.2",
+  "description": "Local EventCatalog core package for internal use",
+  "type": "module",
+  "main": "dist/eventcatalog.js",
+  "bin": {
+    "eventcatalog": "bin/eventcatalog.js"
+  },
+  "files": [
+    "eventcatalog/",
+    "!eventcatalog/**/__tests__/",
+    "bin/",
+    "dist/",
+    "default-files-for-collections/",
+    "examples/",
+    "create-local-eventcatalog.js"
+  ],
+  "scripts": {
+    "dev": "astro dev",
+    "build:bin": "tsup",
+    "test": "vitest",
+    "start": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "astro": "astro",
+    "start:catalog": "node scripts/start-catalog-locally.js",
+    "pagefind": "node scripts/pagefind.js",
+    "preview:catalog": "node scripts/preview-catalog-locally.js",
+    "generate:catalog": "node scripts/generate-catalog-locally.js",
+    "verify-build:catalog": "rimraf dist && pnpm run build:cd",
+    "format": "prettier --config .prettierrc --write \"**/*.{js,jsx,ts,tsx,json,astro}\"",
+    "format:diff": "prettier --config .prettierrc --list-different \"**/*.{js,jsx,ts,tsx,json,astro}\"",
+    "create": "node create-local-eventcatalog.js"
+  }
+}

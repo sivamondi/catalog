@@ -1,0 +1,30 @@
+---
+id: InventoryService
+version: 0.0.1
+name: Inventory Service
+summary: |
+  Service that handles the inventory
+owners:
+    - dboyne
+    - full-stack
+    - mobile-devs
+receives:
+  - id: OrderConfirmed
+  - id: OrderCancelled
+  - id: OrderAmended
+  - id: UpdateInventory
+sends:
+  - id: InventoryAdjusted
+  - id: OutOfStock
+repository:
+  language: JavaScript
+  url: https://github.com/event-catalog/pretend-shipping-service
+---
+
+## Overview
+
+The Inventory Service is a critical component of the system responsible for managing product stock levels, tracking inventory movements, and ensuring product availability. It interacts with other services to maintain accurate inventory records and supports operations such as order fulfillment, restocking, and inventory audits.
+
+## Architecture diagram
+
+<NodeGraph title="Hello world" />

@@ -1,0 +1,42 @@
+# Multi-stage build for EventCatalog production deployment
+FROM node:20-slim AS builder
+
+# Install pnpm
+RUN corepack enable && corepack prepare pnpm@latest --activate
+
+WORKDIR /app
+
+# Copy package files
+COPY package.json pnpm-lock.yaml ./
+
+# Install dependencies
+RUN pnpm install
+
+# Copy source code
+COPY . .
+
+# Build EventCatalog core
+RUN pnpm run build:bin
+
+# Build the example catalog (or copy your project)
+COPY examples/default ./project
+WORKDIR /app/project
+
+# Install project dependencies
+RUN npm install
+
+# Build the static site
+RUN npm run build
+
+# Production stage
+FROM nginx:alpine
+
+# Copy built static files
+COPY --from=builder /app/project/dist /usr/share/nginx/html
+
+# Copy nginx configuration
+COPY nginx.conf /etc/nginx/nginx.conf
+
+EXPOSE 80
+
+CMD ["nginx", "-g", "daemon off;"]

@@ -1,0 +1,15 @@
+#!/bin/bash
+# Global wrapper for creating EventCatalog projects locally
+
+# Find the EventCatalog installation directory
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+EVENTCATALOG_DIR="$(dirname "$SCRIPT_DIR")"
+
+if [ ! -f "$EVENTCATALOG_DIR/create-local-eventcatalog.js" ]; then
+    echo "❌ EventCatalog not found at: $EVENTCATALOG_DIR"
+    echo "   Please run this script from the EventCatalog directory"
+    exit 1
+fi
+
+# Run the create script
+node "$EVENTCATALOG_DIR/create-local-eventcatalog.js" "$@"

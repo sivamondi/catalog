@@ -1,0 +1,14 @@
+{
+  "name": "my-company-catalog",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node ../dist/eventcatalog.js dev",
+    "build": "node ../dist/eventcatalog.js build",
+    "generate": "node ../dist/eventcatalog.js generate",
+    "preview": "node ../dist/eventcatalog.js preview"
+  },
+  "dependencies": {
+    "@eventcatalog/core": "file:.."
+  }
+}
