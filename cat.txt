@@ -1,0 +1,331 @@
+# Multi-Rail Instant Payments Platform — Architecture Blueprint
+### UK FPS · EU SEPA Instant · US RTP/FedNow
+
+---
+
+## 1. Objective
+
+Design and build a single, reusable **Instant Payments Platform** capable of supporting **UK FPS, EU SEPA Instant, and US RTP/FedNow**, addressing the following non-negotiable requirements:
+
+| # | Requirement |
+|---|---|
+| 1 | Flexible, declarative workflow capability per rail (US RTP, EU SEPA, UK FPS) |
+| 2 | Reusable components across rails |
+| 3 | Highly scalable |
+| 4 | Independently deployable and runnable per region (US / UK / EU) |
+| 5 | No single point of failure |
+| 6 | Active-active across multiple data centers |
+| 7 | Standard enterprise capabilities — observability, security, resiliency |
+
+**Stack:** Spring Boot · MongoDB
+
+This is a **ground-up design** — it does not extend the existing UK Instant Payments Platform (built on JetBrains MPS + Iconsolutions library), following a review that identified maintainability challenges, vendor lock-in, and a steep learning curve on the proprietary DSL tooling.
+
+---
+
+## 2. High-Level Architecture
+
+The platform separates **rail-specific translation** (thin adapters) from **rail-agnostic business logic** (the reusable core), connected through a **declarative workflow engine** so that adding or changing a rail's flow is a configuration change, not a code change.
+
+Client-side entry is via **Volante** (the corporate client's vendor payment gateway). Volante connects **directly** to the US RTP/FedNow networks itself — Barclays does not connect to that network directly for this rail. Barclays connects to Volante over a **dedicated Equinix ExpressRoute line**, carrying credit-transfer instruction traffic into **Akana Gateway** — Barclays' enterprise API gateway, providing API management, authentication, throttling, and routing before the request reaches the platform's Rail Adapter Layer. UK FPS and EU SEPA continue to connect to their clearing networks directly from the Rail Adapter Layer (unless/until a similar vendor-mediated model is adopted for those rails).
+
+![High-level architecture](01-high-level-architecture.png)
+
+<details>
+<summary>Mermaid source (paste into Confluence's Mermaid macro)</summary>
+
+```mermaid
+graph TB
+    subgraph VENDOR["Vendor / Client Layer"]
+        VOLANTE["Volante<br/>(Vendor Payment Gateway)"]
+    end
+
+    subgraph AKANALAYER["Barclays API Gateway"]
+        AKANA["Akana Gateway<br/>(API mgmt, auth, throttling, routing)"]
+    end
+
+    subgraph GW["Rail Network Gateway Layer"]
+        RTP["US RTP / FedNow Network<br/>(pacs.008/pacs.002)"]
+        FPS["UK FPS Network<br/>(ISO 8583 / ISO 20022)"]
+        SEPA["EU SEPA Inst Network<br/>(pacs.008/pacs.002)"]
+    end
+
+    subgraph CORE["Core Payment Platform — Spring Boot"]
+        RAILADAPT["Rail Adapter Layer<br/>(rail-specific translation only)"]
+        WFENGINE["Declarative Workflow Engine<br/>(config-driven per-rail flows)"]
+        DOMAINCORE["Domain Core<br/>Validation · Idempotency · Business Rules<br/>(rail-agnostic)"]
+        SHAREDSVC["Shared Services<br/>Account Lookup · Sanctions · Posting · Ledger"]
+    end
+
+    subgraph DATA["Data Layer"]
+        MONGO[("MongoDB<br/>Immutable Event Store +<br/>Account Reference Data")]
+    end
+
+    subgraph DOWNSTREAM["Downstream Systems"]
+        CORE_BANK["Core Banking / DDA"]
+        SANCTIONS["Sanctions Screening"]
+        FRAUD["Fraud Engine"]
+        RECON["Recon / OMNI Platform"]
+    end
+
+    subgraph OBS["Cross-Cutting: Observability & Resilience"]
+        LOGGING["Centralized Logging"]
+        METRICS["Metrics / Dashboards"]
+        TRACING["Distributed Tracing"]
+        ALERT["Alerting"]
+        CB["Circuit Breakers / Retry / DLQ"]
+    end
+
+    VOLANTE -->|"direct connection<br/>(Volante-managed)"| RTP
+    VOLANTE -->|"Equinix ExpressRoute<br/>(dedicated line)<br/>credit transfer calls"| AKANA
+    AKANA --> RAILADAPT
+    RAILADAPT -->|"clearing network"| FPS
+    RAILADAPT -->|"clearing network"| SEPA
+    RAILADAPT --> WFENGINE
+    WFENGINE --> DOMAINCORE
+    DOMAINCORE --> SHAREDSVC
+    SHAREDSVC --> MONGO
+    SHAREDSVC --> CORE_BANK
+    SHAREDSVC --> SANCTIONS
+    SHAREDSVC --> FRAUD
+    SHAREDSVC --> RECON
+
+    CORE -.instrumented by.-> OBS
+```
+</details>
+
+**Key design point:** rail adapters only translate wire formats (ISO 20022 pacs.008/002 for RTP & SEPA, ISO 8583/20022 for FPS) into a **canonical internal payment model**. Everything downstream of that — validation, idempotency, sanctions orchestration, posting — is rail-agnostic and shared.
+
+**Why Akana Gateway sits in front:** it's Barclays' standard enterprise API gateway, so putting it ahead of the Rail Adapter Layer keeps API management (auth, rate limiting, routing, versioning) consistent with how every other vendor integration into Barclays already works — Volante doesn't call the platform directly, it calls Akana over the dedicated ExpressRoute line, and Akana routes into the platform. This also means the platform itself never has to implement gateway-level concerns (auth, throttling) — those stay centralized at Akana, one more thing the reusable core doesn't need to own.
+
+---
+
+## 3. Declarative Workflow Engine — Decision: Spring State Machine
+
+This directly satisfies **Requirement #1**. Each rail has different steps, timing, and exception paths (e.g., US RTP's ACWP hold-and-verify state, SEPA's R-transaction returns, FPS's CHAPS fallback). We need the *flow* to be config, not hard-coded Java.
+
+**Decision: Spring State Machine**, with a thin custom YAML layer on top to make it genuinely declarative per rail.
+
+| Option considered | Why not chosen |
+|---|---|
+| Camunda (BPMN) | Disqualified — since Camunda 8.6, self-managed production deployment requires a paid license, which conflicts with our no-licensing-cost requirement |
+| Temporal | Ruled out — introduces a separate Go-based cluster to operate; not the direction we want to take |
+| Flowable | Requires a relational database for its own engine state (JDBC-based); its MongoDB persistence module is an unmaintained alpha, not production-safe — conflicts with our single-database-technology approach |
+| **Spring State Machine** | **Selected** — Apache 2.0, no separate cluster (embedded in the Spring Boot app itself), no licensing cost, no vendor lock-in, and persists naturally against our existing MongoDB layer |
+
+**Why this fits our constraints (10-year maintainability, no licensing, no vendor lock-in, vulnerability management):**
+- Apache 2.0 license, genuinely open source — no production license trap
+- No new infrastructure cluster to operate, patch, or secure — it's a library inside the existing Spring Boot app
+- Full source visibility for security review; patched via standard dependency scanning (OWASP Dependency-Check/Snyk) alongside the rest of the stack
+- As part of the mainstream Spring ecosystem, very low risk of disappearing or changing license terms over a 10-year horizon
+
+**How it delivers "declarative" per rail:** the state/transition shape for each rail (US RTP, UK FPS, EU SEPA) is defined in a YAML file per rail, parsed at startup and used to build the machine via Spring State Machine's `StateMachineBuilder` API — so adding or changing a rail's flow is a YAML edit, not a code change or redeploy. Guards and actions (the actual business/compliance logic — e.g. "is this sanctions result clear?") stay as regular Spring beans, referenced by name from the YAML. This keeps flow structure declarative while keeping compliance-sensitive logic in tested, reviewed code.
+
+**Decision points (choice pseudostates):** Spring State Machine's `.withChoice()` construct models exactly the kind of branching a payment needs — e.g., after a sanctions check, routing to Cleared / ACWP-Held / Rejected based on guard conditions evaluated against the sanctions result, all defined declaratively rather than as nested if/else code.
+
+**Durability note:** Spring State Machine does not provide durable, cluster-native long-running state out of the box (unlike Temporal) — for the US RTP ACWP hold scenario (a payment that may sit pending manual sanctions review for an extended period), we will implement a `StateMachinePersister` backed by MongoDB so in-flight payment state survives app restarts and can be rehydrated on any node — consistent with the active-active, no-SPOF requirement.
+
+---
+
+## 4. Reusable Components (Requirement #2)
+
+![Reusable components](02-reusable-components.png)
+
+<details>
+<summary>Mermaid source</summary>
+
+```mermaid
+graph TB
+    subgraph RAILPLUGINS["Rail-Specific Plugins (thin, swappable)"]
+        USPLUG["US RTP Plugin<br/>FedNow/TCH mapping, ACWP handling"]
+        UKPLUG["UK FPS Plugin<br/>ISO 8583/20022 mapping, CHAPS fallback"]
+        EUPLUG["EU SEPA Plugin<br/>SCT Inst mapping, R-transactions"]
+    end
+
+    subgraph REUSABLE["Reusable Core (shared across all rails)"]
+        WFDEF["Declarative Workflow Definitions<br/>(YAML/JSON per rail, same engine)"]
+        VALIDATION["Validation Framework"]
+        IDEMP["Idempotency Framework"]
+        ORCH["Orchestration / Saga Layer"]
+        LOOKUP["Account Lookup Service"]
+        SCREEN["Sanctions Screening Service"]
+        POST["Posting / Ledger Service"]
+        AUDIT["Immutable Audit Store"]
+    end
+
+    USPLUG --> WFDEF
+    UKPLUG --> WFDEF
+    EUPLUG --> WFDEF
+    WFDEF --> ORCH
+    ORCH --> VALIDATION
+    ORCH --> IDEMP
+    ORCH --> LOOKUP
+    ORCH --> SCREEN
+    ORCH --> POST
+    ORCH --> AUDIT
+```
+</details>
+
+**Principle:** ~80-90% of the platform (validation, idempotency, orchestration, sanctions integration pattern, posting, audit) is **shared code, one codebase**. Only the rail plugin — message mapping and rail-specific exception states — is written per rail. New rail = new plugin + new YAML workflow, not a new platform.
+
+---
+
+## 5. Independent Regional Deployability & Data Residency (Requirement #4)
+
+![Regional deployment model](03-regional-deployment.png)
+
+<details>
+<summary>Mermaid source</summary>
+
+```mermaid
+graph LR
+    subgraph US["US Region — Fully Independent Stack"]
+        US_L4["L4 Load Balancer / VIP<br/>(fronts Akana node pool)"]
+        US_AKANA["Akana Gateway<br/>(data plane, US)<br/>load-balances to app tier"]
+        US_APP["Platform Instance (US)"]
+        US_DB[("MongoDB - US<br/>data resident in US")]
+        US_L4 --> US_AKANA
+        US_AKANA --> US_APP
+        US_APP --> US_DB
+    end
+
+    subgraph UK["UK Region — Fully Independent Stack"]
+        UK_L4["L4 Load Balancer / VIP<br/>(fronts Akana node pool)"]
+        UK_AKANA["Akana Gateway<br/>(data plane, UK)<br/>load-balances to app tier"]
+        UK_APP["Platform Instance (UK)"]
+        UK_DB[("MongoDB - UK<br/>data resident in UK")]
+        UK_L4 --> UK_AKANA
+        UK_AKANA --> UK_APP
+        UK_APP --> UK_DB
+    end
+
+    subgraph EU["EU Region — Fully Independent Stack"]
+        EU_L4["L4 Load Balancer / VIP<br/>(fronts Akana node pool)"]
+        EU_AKANA["Akana Gateway<br/>(data plane, EU)<br/>load-balances to app tier"]
+        EU_APP["Platform Instance (EU)"]
+        EU_DB[("MongoDB - EU<br/>data resident in EU")]
+        EU_L4 --> EU_AKANA
+        EU_AKANA --> EU_APP
+        EU_APP --> EU_DB
+    end
+
+    CONTROLPLANE["Akana Control Plane<br/>(Community Manager — API/policy design)<br/>central, design-time only, not in request path"]
+    CONTROLPLANE -.pushes policy config.-> US_AKANA
+    CONTROLPLANE -.pushes policy config.-> UK_AKANA
+    CONTROLPLANE -.pushes policy config.-> EU_AKANA
+
+    SHARED["Shared: Versioned Core Libraries,<br/>Workflow Engine, CI/CD Pipeline, Config Templates"]
+
+    SHARED -.deploys independently to.-> US_APP
+    SHARED -.deploys independently to.-> UK_APP
+    SHARED -.deploys independently to.-> EU_APP
+```
+</details>
+
+**Key design point:** the codebase is shared and versioned centrally, but each region gets its **own deployed instance, own MongoDB, and its own Akana Gateway data-plane nodes**, deployed via the same CI/CD pipeline with region-specific config. No region has a runtime dependency on another region — US can deploy, scale, or fail independently of UK or EU. This also satisfies data residency requirements per jurisdiction (GDPR for EU, UK data rules, US data rules) since customer/payment data never crosses region boundaries.
+
+**Load balancing layering, clarified:** Akana Gateway already load-balances outbound to backend app instances itself (standard API gateway behavior), so no separate load balancer is needed *between* Akana and the app tier. What's still needed is a lightweight **L4 load balancer or VIP in front of the Akana node pool** — something has to distribute incoming traffic across Akana's own multiple instances before Akana's routing/policy logic runs.
+
+**Akana topology — global vs per-region:** the **data plane** (the actual gateway nodes enforcing auth/throttling/routing on live traffic) is deployed **per region**, matching the independent-deployability requirement exactly — a regional Akana data plane fails or scales independently of the others. Only the **control plane** (API and policy design/authoring, via Akana Community Manager) is centralized — it's a design-time tool, not in the live transaction path, so it being a single shared instance does not violate the no-SPOF requirement. Each regional data plane caches its policy configuration locally and continues enforcing it even if the control plane is briefly unreachable.
+
+---
+
+## 6. No Single Point of Failure & Active-Active Multi-DC (Requirements #5 & #6)
+
+![Active-active multi-DC](04-active-active-multidc.png)
+
+<details>
+<summary>Mermaid source</summary>
+
+```mermaid
+graph TB
+    GTM["Global Traffic Manager / DNS<br/>(health-check based routing)"]
+
+    subgraph DC1["Data Center 1 — ACTIVE"]
+        L41["L4 Load Balancer / VIP<br/>(fronts Akana node pool)"]
+        AKANA1["Akana Gateway<br/>(data plane nodes)<br/>load-balances to app tier"]
+        APP1A["App Node 1"]
+        APP1B["App Node 2"]
+        MONGO1A[("MongoDB Node 1<br/>Barclays GIT managed")]
+        MONGO1B[("MongoDB Node 2<br/>Barclays GIT managed")]
+        MONGO1C[("MongoDB Node 3<br/>Barclays GIT managed")]
+        L41 --> AKANA1
+        AKANA1 --> APP1A
+        AKANA1 --> APP1B
+        APP1A --> MONGO1A
+        APP1B --> MONGO1A
+    end
+
+    subgraph DC2["Data Center 2 — ACTIVE"]
+        L42["L4 Load Balancer / VIP<br/>(fronts Akana node pool)"]
+        AKANA2["Akana Gateway<br/>(data plane nodes)<br/>load-balances to app tier"]
+        APP2A["App Node 1"]
+        APP2B["App Node 2"]
+        MONGO2A[("MongoDB Node 4<br/>Barclays GIT managed")]
+        MONGO2B[("MongoDB Node 5<br/>Barclays GIT managed")]
+        L42 --> AKANA2
+        AKANA2 --> APP2A
+        AKANA2 --> APP2B
+        APP2A --> MONGO2A
+        APP2B --> MONGO2A
+    end
+
+    GTM --> L41
+    GTM --> L42
+    MONGO1A <-->|"replica set"| MONGO1B
+    MONGO1A <-->|"replica set"| MONGO1C
+    MONGO1A <-->|"cross-DC replication"| MONGO2A
+    MONGO2A <-->|"replica set"| MONGO2B
+```
+</details>
+
+**MongoDB topology — 5 nodes, 3 in DC1 + 2 in DC2:** MongoDB is consumed as a **managed service via Barclays GIT (Global Infrastructure)**, so provisioning/patching is handled centrally, but the replica set topology itself still needs to be specified. We are using **5 data-bearing nodes rather than 3+arbiter or 4+arbiter** — arbiters hold no data (no real redundancy benefit) and complicate `"w": "majority"` write-concern behavior, which matters for payment-critical writes. A 5-node set tolerates losing any 2 nodes without losing write availability.
+
+**Important caveat, called out explicitly for the CIO:** with only 2 physical data centers, whichever DC holds the majority of nodes (DC1, with 3 of 5 here) is still a latent dependency — losing DC1 entirely drops the set to 2 of 5 nodes, below majority, and the cluster cannot elect a primary until DC1 recovers. **A true zero-SPOF database layer requires a third location** (even a lightweight witness site) so no single DC ever holds an outright majority alone. This is flagged as a known gap to resolve with Barclays GIT, not silently designed around.
+
+**Load balancing layering, clarified:** Akana Gateway already load-balances to backend app instances itself, so no separate load balancer sits between Akana and the app tier. A lightweight **L4 load balancer/VIP fronts each DC's Akana node pool**, distributing traffic across Akana's own multiple instances before Akana's routing/policy logic runs — this is one layer below the Global Traffic Manager, which handles cross-DC (not intra-DC) routing.
+
+**Per layer, this is how SPOF is eliminated:**
+
+| Layer | How SPOF is avoided |
+|---|---|
+| Traffic entry | Global Traffic Manager health-checks both DCs; automatic re-routing, no manual failover |
+| **API gateway** | **Akana Gateway data-plane nodes run in both DCs**, active-active, fronted by a lightweight L4 load balancer/VIP per DC; the Akana control plane (policy design) is central but design-time only, not in the live request path |
+| App tier | Stateless Spring Boot instances, ≥2 per DC, behind a load balancer; any node can fail without customer impact |
+| Database (including account lookup reads) | MongoDB 5-node replica set (Barclays GIT managed), 3 nodes in DC1 + 2 in DC2; tolerates any 2-node loss; account reference reads served from MongoDB directly (no separate cache tier). *Caveat: full loss of the 3-node DC still drops below majority — a 3rd location is the only way to fully close this gap.* |
+| Messaging (Kafka/MQ) | Multi-broker cluster spanning DCs, partitioned with replication factor ≥2 |
+| Workflow engine | Spring State Machine runs embedded in each app node; per-payment state persisted to MongoDB so any node in either DC can resume a payment |
+
+**Active-active, not active-passive:** both DCs serve live production traffic simultaneously. Loss of a DC results in automatic traffic shift with no manual intervention and no data loss (given synchronous or near-synchronous replication within the region).
+
+---
+
+## 7. Enterprise Cross-Cutting Concerns (Requirement #7)
+
+| Concern | Approach |
+|---|---|
+| **Observability** | Centralized structured logging (correlation ID per payment across all services), metrics/dashboards (throughput, latency, error rate per rail), distributed tracing (end-to-end per-payment trace across adapters/services), proactive alerting on SLA breach |
+| **Resiliency patterns** | Circuit breakers and retries on all downstream calls (sanctions, core banking, cache); dead-letter queues for poison messages; timeouts tuned per rail SLA |
+| **Security** | mTLS between services, encryption at rest (MongoDB) and in transit, secrets management (vault-based), least-privilege service accounts |
+| **Idempotency** | Enforced centrally in the reusable core — protects against duplicate submissions/retries across all three rails uniformly |
+| **Audit & compliance** | Immutable event store (MongoDB) per region, full payment lifecycle history, supports regulator/dispute investigations |
+| **CI/CD** | Single pipeline, region-specific deployment targets, config-as-code per region/rail |
+| **Vendor/API gateway** | Akana Gateway fronts all vendor (Volante) traffic — centralizes auth, throttling, routing before requests reach the platform, keeping these concerns out of the reusable core |
+
+---
+
+## 8. Requirement Coverage Summary
+
+| Requirement | Addressed By |
+|---|---|
+| Declarative workflows per rail | Spring State Machine, driven by a per-rail YAML definition parsed into `StateMachineBuilder` at runtime; decision points modeled as choice pseudostates (Section 3) |
+| Reusable components | Rail-agnostic core (validation, idempotency, orchestration, posting, audit) shared across all rails; only thin plugins are rail-specific (Section 4) |
+| Highly scalable | Stateless app tier, MongoDB sharding and read replicas, async messaging on hot paths |
+| Independently deployable per region | Fully isolated regional stacks — own app instance, own DB, own cache, own data residency (Section 5) |
+| No single point of failure | Every layer (traffic, app, cache, DB, messaging, workflow engine) is clustered/redundant (Section 6) |
+| Active-active multi-DC | Both DCs serve live traffic with synchronous replication and automatic failover (Section 6) |
+| Enterprise-grade | Observability, resiliency, security, and compliance built into the core, not bolted on (Section 7) |
+
+---
+
+*Diagrams provided as both rendered PNG (attach as Confluence images) and Mermaid source (paste into Confluence's Mermaid macro for live-editable diagrams).*
